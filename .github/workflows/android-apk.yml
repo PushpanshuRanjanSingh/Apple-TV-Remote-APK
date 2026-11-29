@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Test and build debug APK
+    name: Test app without publishing a debug APK
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -33,16 +33,8 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests and build debug APK
-        run: ./gradlew --no-daemon :app:testProdDebugUnitTest :app:assembleProdDebug
-
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-tv-remote-debug-apk
-          path: app/build/outputs/apk/prod/debug/app-prod-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+      - name: Run unit tests and release lint checks
+        run: ./gradlew --no-daemon :app:testProdDebugUnitTest :app:lintVitalProdRelease
 
   release:
     name: Build and publish signed release APK

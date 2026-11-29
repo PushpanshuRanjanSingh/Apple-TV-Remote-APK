@@ -1,6 +1,6 @@
 # Building and releasing the Android APK
 
-Pull requests and pushes to `main` run the production-debug unit tests and build a debug APK. The APK is available from the workflow run's `apple-tv-remote-debug-apk` artifact.
+Pull requests, pushes to `main`, and manual workflow runs execute unit tests and production release lint checks. No debug APK is assembled or published.
 
 ## Configure release signing
 
@@ -15,4 +15,4 @@ Keep the keystore and its passwords private. The same signing key must be retain
 
 ## Publish a release
 
-Push a version tag such as `v1.0.0`. The workflow runs tests, builds the signed `prodRelease` APK, and attaches `app-prod-release.apk` to a GitHub Release for that tag.
+Push a version tag such as `v1.0.0`. The workflow runs tests, builds the signed `prodRelease` APK, and attaches `app-prod-release.apk` to a GitHub Release for that tag. A production-signed release cannot be built until all four signing secrets above are configured.
