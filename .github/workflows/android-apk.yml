@@ -41,6 +41,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build-and-test
     runs-on: ubuntu-latest
+    environment: Prod
     permissions:
       contents: write
     steps:
@@ -68,10 +69,10 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          : "${ANDROID_KEYSTORE_BASE64:?Configure the ANDROID_KEYSTORE_BASE64 repository secret}"
-          : "${ANDROID_KEYSTORE_PASSWORD:?Configure the ANDROID_KEYSTORE_PASSWORD repository secret}"
-          : "${ANDROID_KEY_ALIAS:?Configure the ANDROID_KEY_ALIAS repository secret}"
-          : "${ANDROID_KEY_PASSWORD:?Configure the ANDROID_KEY_PASSWORD repository secret}"
+          : "${ANDROID_KEYSTORE_BASE64:?Configure the ANDROID_KEYSTORE_BASE64 secret in the Prod environment}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Configure the ANDROID_KEYSTORE_PASSWORD secret in the Prod environment}"
+          : "${ANDROID_KEY_ALIAS:?Configure the ANDROID_KEY_ALIAS secret in the Prod environment}"
+          : "${ANDROID_KEY_PASSWORD:?Configure the ANDROID_KEY_PASSWORD secret in the Prod environment}"
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release-key.jks"
 
       - name: Build signed production APK
