@@ -1,0 +1,30 @@
+# Gradle and Android build output
+.gradle/
+.kotlin/
+**/build/
+**/captures/
+**/.externalNativeBuild/
+**/.cxx/
+
+# Android Studio and local SDK configuration
+.idea/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
+
+# Generated packages and profiling output
+*.apk
+*.aab
+*.ap_
+*.hprof
+*.log
+
+# Local signing material and properties
+*.jks
+*.keystore
+*.jceks
+*.p12
+*.pfx
+keystore.properties
+signing.properties
