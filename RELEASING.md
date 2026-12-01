@@ -15,5 +15,6 @@ Keep the keystore and its passwords private. The same signing key must be retain
 
 ## Publish a release or run a release build
 
-- **Push to `main` or manual workflow run (APK artifact):** Every push to `main` and every manual run in **Actions → Android APK → Run workflow** (with `build_release_apk` enabled) builds the signed `prodRelease` APK using the `Prod` environment secrets and uploads `app-prod-release-apk` as a workflow artifact.
-- **Tagged GitHub Release:** Push a version tag such as `v1.0.0`. The workflow runs tests, builds the signed `prodRelease` APK, uploads the artifact, and attaches `app-prod-release.apk` to a GitHub Release for that tag.
+- **Sequential queue:** Workflow runs use `concurrency` (`android-apk-queue`, `cancel-in-progress: false`), so builds run one by one in order without parallel overlap.
+- **Push to `main` or manual workflow run:** Every push to `main` and every manual run in **Actions → Android APK → Run workflow** builds the signed `prodRelease` APK (`versionCode = github.run_number`, `versionName = 1.0.<run_number>` or custom `version_name`), uploads `app-prod-release-apk` as a workflow artifact, and publishes a GitHub Release (`v1.0.<run_number>`).
+- **Tagged GitHub Release:** Push a version tag such as `v1.0.0` to publish a release for that exact tag.
