@@ -211,17 +211,17 @@ class AppleTvDiscoveryManager(private val context: Context) {
    */
   suspend fun probeHostDirectly(host: String): DiscoveredDevice? = withContext(Dispatchers.IO) {
     val cleanHost = host.trim()
-    if (cleanHost.isEmpty()) return@withContext null
+    if (!isValidHostLiteral(cleanHost)) return@withContext null
 
     val airplayOpen = isPortReachable(cleanHost, DEFAULT_AIRPLAY_PORT)
     val companionPort = (49152..49160).firstOrNull { isPortReachable(cleanHost, it, timeoutMs = 450) }
     if (!airplayOpen && companionPort == null) return@withContext null
 
     val info = if (airplayOpen) fetchAirPlayInfo(cleanHost, DEFAULT_AIRPLAY_PORT) else emptyMap()
-    val name = info["name"] ?: "Apple TV ($cleanHost)"
-    val model = info["model"] ?: "Apple TV"
-    val osVersion = info["osBuildVersion"] ?: ""
-    val deviceId = info["deviceID"] ?: "atv-$cleanHost"
+    val name = sanitizeDisplayString(info["name"]) ?: "Apple TV ($cleanHost)"
+    val model = sanitizeDisplayString(info["model"]) ?: "Apple TV"
+    val osVersion = sanitizeDisplayString(info["osBuildVersion"]) ?: ""
+    val deviceId = sanitizeDisplayString(info["deviceID"]) ?: "atv-$cleanHost"
 
     val protocols = buildList {
       if (companionPort != null) add("companion")
@@ -260,7 +260,8 @@ class AppleTvDiscoveryManager(private val context: Context) {
         val buf = ByteArrayOutputStream()
         val tmp = ByteArray(4096)
         val input = socket.getInputStream()
-        while (true) {
+        val deadlineMs = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < deadlineMs) {
           val n = input.read(tmp)
           if (n <= 0) break
           buf.write(tmp, 0, n)
@@ -303,6 +304,19 @@ class AppleTvDiscoveryManager(private val context: Context) {
     const val COMPANION_SERVICE_TYPE = "_companion-link._tcp."
     const val AIRPLAY_SERVICE_TYPE = "_airplay._tcp."
     const val DEFAULT_AIRPLAY_PORT = 7000
+
+    private val HOST_PATTERN = Regex("^[A-Za-z0-9.:\\-\\[\\]%]{1,253}$")
+
+    internal fun isValidHostLiteral(host: String): Boolean {
+      if (host.isEmpty() || host.length > 253) return false
+      if (host.any { it == '\r' || it == '\n' || it.isWhitespace() || it == '/' || it == '@' }) return false
+      return HOST_PATTERN.matches(host)
+    }
+
+    private fun sanitizeDisplayString(raw: String?): String? {
+      val cleaned = raw?.filter { !it.isISOControl() }?.trim()?.take(128)
+      return cleaned?.takeIf { it.isNotEmpty() }
+    }
 
     internal fun mergeRecords(
       records: List<RawServiceRecord>,

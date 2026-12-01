@@ -108,7 +108,7 @@ class ProtocolCodecTest {
     val salt = "11223344556677889900aabbccddeeff".hexBytes()
     val serverB = ByteArray(384) { 0x02 }
     val session = HapAuthSession(authPrivateSeed = seed)
-    val (pubA, m1) = session.computeSrpProof("1234", serverB, salt)
+    val (pubA, m1) = session.computeSrpProof("1234", serverB, salt, ephemeralSeedOverride = seed)
     val expectedM1 = (
       "6fb60b90a652f47c84fc44a47f71735e3581d298783d98710a2c4e2d2a831032" +
         "0525d10caa0f89de10d7a0e85c4c54e37d6b566a97b0eb0df8831b04eb0660bd"

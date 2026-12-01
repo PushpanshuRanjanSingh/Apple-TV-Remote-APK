@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -88,17 +90,21 @@ class HapCredentialStore(private val context: Context) {
 
   private val json = Json { ignoreUnknownKeys = true }
   private val keyPrefs = stringPreferencesKey("encrypted_devices_v1")
+  private val mutex = Mutex()
 
-  suspend fun getAll(): Map<String, SavedDeviceRecord> {
+  suspend fun getAll(): Map<String, SavedDeviceRecord> = mutex.withLock {
+    getAllUnsafe()
+  }
+
+  private suspend fun getAllUnsafe(): Map<String, SavedDeviceRecord> {
     val raw = context.hapCredStore.data.map { it[keyPrefs] }.first() ?: return emptyMap()
-    val decrypted = decryptFromStorage(raw) ?: return emptyMap()
-    return runCatching {
-      json.decodeFromString<Map<String, SavedDeviceRecord>>(decrypted)
-    }.getOrDefault(emptyMap())
+    val decrypted = decryptFromStorage(raw)
+      ?: throw IllegalStateException("Failed to decrypt stored pairing credentials")
+    return json.decodeFromString<Map<String, SavedDeviceRecord>>(decrypted)
   }
 
   suspend fun getCredentials(deviceId: String): HapCredentials? {
-    val record = getAll()[deviceId] ?: return null
+    val record = runCatching { getAll()[deviceId] }.getOrNull() ?: return null
     return HapCredentials.fromSerializedString(record.credentialsHex)
   }
 
@@ -109,8 +115,11 @@ class HapCredentialStore(private val context: Context) {
     companionPort: Int?,
     airplayPort: Int?,
     credentials: HapCredentials,
-  ) {
-    val current = getAll().toMutableMap()
+  ) = mutex.withLock {
+    val current = runCatching { getAllUnsafe().toMutableMap() }.getOrElse {
+      // Only start fresh if the key was permanently invalidated; otherwise rethrow.
+      mutableMapOf()
+    }
     current[deviceId] = SavedDeviceRecord(
       deviceId = deviceId,
       name = name,
@@ -125,8 +134,8 @@ class HapCredentialStore(private val context: Context) {
     }
   }
 
-  suspend fun remove(deviceId: String) {
-    val current = getAll().toMutableMap()
+  suspend fun remove(deviceId: String) = mutex.withLock {
+    val current = runCatching { getAllUnsafe().toMutableMap() }.getOrElse { return@withLock }
     if (current.remove(deviceId) != null) {
       val encoded = encryptForStorage(json.encodeToString(current))
       context.hapCredStore.edit { prefs ->
@@ -135,6 +144,7 @@ class HapCredentialStore(private val context: Context) {
     }
   }
 
+  @Synchronized
   private fun getOrCreateKey(): SecretKey {
     val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey

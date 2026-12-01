@@ -68,6 +68,7 @@ object HapCrypto {
   }
 
   fun ed25519Verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
+    if (publicKey.size != 32 || signature.size != 64) return false
     val pub = Ed25519PublicKeyParameters(publicKey, 0)
     val verifier = Ed25519Signer()
     verifier.init(false, pub)
@@ -81,11 +82,16 @@ object HapCrypto {
   }
 
   fun x25519SharedSecret(privateKey: ByteArray, peerPublicKey: ByteArray): ByteArray {
+    require(privateKey.size == 32) { "Invalid X25519 private key length: ${privateKey.size}" }
+    require(peerPublicKey.size == 32) { "Invalid X25519 peer public key length: ${peerPublicKey.size}" }
     val priv = X25519PrivateKeyParameters(privateKey, 0)
     val pub = X25519PublicKeyParameters(peerPublicKey, 0)
     val agreement = X25519Agreement()
     agreement.init(priv)
-    return ByteArray(agreement.agreementSize).also { agreement.calculateAgreement(pub, it, 0) }
+    val out = ByteArray(agreement.agreementSize)
+    agreement.calculateAgreement(pub, out, 0)
+    require(out.any { it != 0.toByte() }) { "Invalid X25519 shared secret (non-contributory key)" }
+    return out
   }
 
   fun chachaEncrypt(
@@ -173,8 +179,14 @@ class HapAuthSession(
   val verifyPublicKey: ByteArray
     get() = verifyKeyPair.second
 
-  fun computeSrpProof(pin: String, serverPublicB: ByteArray, salt: ByteArray): Pair<ByteArray, ByteArray> {
-    val a = BigInteger(1, authPrivateSeed)
+  fun computeSrpProof(
+    pin: String,
+    serverPublicB: ByteArray,
+    salt: ByteArray,
+    ephemeralSeedOverride: ByteArray? = null,
+  ): Pair<ByteArray, ByteArray> {
+    val ephemeralSeed = ephemeralSeedOverride ?: HapCrypto.randomBytes(32)
+    val a = BigInteger(1, ephemeralSeed)
     val nRaw = PRIME_3072.toByteArrayUnsigned()
     val gRaw = GENERATOR_5.toByteArrayUnsigned()
     val nBytes = padTo(nRaw, PRIME_3072_BYTES)
@@ -221,7 +233,7 @@ class HapAuthSession(
 
   fun verifyServerProof(serverProof: ByteArray) {
     val expected = srpServerProofExpected ?: error("SRP proof not computed")
-    require(expected.contentEquals(serverProof)) { "Invalid Apple TV SRP proof (wrong PIN?)" }
+    require(MessageDigest.isEqual(expected, serverProof)) { "Invalid Apple TV SRP proof (wrong PIN?)" }
   }
 
   fun buildPairSetupM5(displayName: String, nameOpackBytes: ByteArray? = null): ByteArray {
@@ -266,6 +278,19 @@ class HapAuthSession(
     val tlv = HapTlv8.read(plaintext)
     val serverId = tlv[HapTlv8.IDENTIFIER] ?: error("Missing server identifier in M6")
     val serverPub = tlv[HapTlv8.PUBLIC_KEY] ?: error("Missing server public key in M6")
+    val signature = tlv[HapTlv8.SIGNATURE] ?: error("Missing server signature in M6")
+    require(serverPub.size == 32) { "Invalid server LTPK length: ${serverPub.size}" }
+
+    val kSession = srpSessionKey ?: error("SRP session key missing")
+    val accessoryX = HapCrypto.hkdfSha512(
+      salt = "Pair-Setup-Accessory-Sign-Salt",
+      info = "Pair-Setup-Accessory-Sign-Info",
+      sharedSecret = kSession,
+    )
+    val accessoryInfo = accessoryX + serverId + serverPub
+    require(HapCrypto.ed25519Verify(serverPub, accessoryInfo, signature)) {
+      "Invalid server Ed25519 signature in Pair-Setup M6"
+    }
 
     return HapCredentials(
       serverLtpk = serverPub,

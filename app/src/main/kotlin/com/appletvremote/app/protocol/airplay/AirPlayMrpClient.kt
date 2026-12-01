@@ -285,6 +285,7 @@ class AirPlayMrpClient(
     )
     val evSock = Socket().apply {
       tcpNoDelay = true
+      soTimeout = 30_000
       connect(InetSocketAddress(host, eventPort), 4_000)
     }
     eventSocket = evSock
@@ -341,6 +342,7 @@ class AirPlayMrpClient(
     )
     val sock = Socket().apply {
       tcpNoDelay = true
+      soTimeout = 30_000
       connect(InetSocketAddress(host, dataPort), 4_000)
     }
     dataSocket = sock
@@ -479,11 +481,15 @@ class AirPlayMrpClient(
     try {
       while (scope.isActive) {
         val chunk = readHapBlock(input, cipher) ?: break
+        require(buffer.size() + chunk.size <= MAX_DATA_PACKET_BYTES) {
+          "AirPlay DataStream buffer exceeded limit"
+        }
         buffer.write(chunk)
         var bytes = buffer.toByteArray()
         while (bytes.size >= 32) {
           val size = ByteBuffer.wrap(bytes, 0, 4).order(ByteOrder.BIG_ENDIAN).int
-          if (size < 32 || bytes.size < size) break
+          require(size in 32..MAX_DATA_PACKET_BYTES) { "Invalid DataStream packet size: $size" }
+          if (bytes.size < size) break
           val msgType = String(bytes, 4, 4, StandardCharsets.US_ASCII)
           val seqNo = ByteBuffer.wrap(bytes, 20, 8).order(ByteOrder.BIG_ENDIAN).long
           val payload = bytes.copyOfRange(32, size)
@@ -521,8 +527,10 @@ class AirPlayMrpClient(
   }
 
   private fun handleIncomingMrpBytes(rawData: ByteArray) {
-    val hexPreview = rawData.take(16).joinToString(" ") { "%02x".format(it) }
-    android.util.Log.d("AppleTvRemote", "MRP raw size=${rawData.size} head=[$hexPreview]")
+    if (com.appletvremote.app.BuildConfig.ENABLE_DEBUG_TOOLS) {
+      val hexPreview = rawData.take(16).joinToString(" ") { "%02x".format(it) }
+      android.util.Log.d("AppleTvRemote", "MRP raw size=${rawData.size} head=[$hexPreview]")
+    }
     var pos = 0
     while (pos < rawData.size) {
       val msgBytes: ByteArray = if (rawData[pos] == 0x08.toByte()) {
@@ -530,7 +538,10 @@ class AirPlayMrpClient(
         rawData
       } else {
         val (len, nextPos) = ProtoWire.readVarint(rawData, pos)
-        val end = (nextPos + len.toInt()).coerceAtMost(rawData.size)
+        require(len in 0L..(rawData.size - nextPos).toLong()) {
+          "MRP message length out of bounds: $len"
+        }
+        val end = nextPos + len.toInt()
         val slice = rawData.copyOfRange(nextPos, end)
         pos = end
         slice
@@ -930,14 +941,18 @@ class AirPlayMrpClient(
       buf.write(chunk)
       val bytes = buf.toByteArray()
       if (headerEnd < 0) {
+        require(bytes.size <= MAX_HTTP_HEADER_BYTES) { "AirPlay HTTP header too large" }
         headerEnd = findHeaderEnd(bytes)
         if (headerEnd >= 0) {
           val headStr = String(bytes, 0, headerEnd, StandardCharsets.US_ASCII)
           val clLine = headStr.lines().firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
           contentLength = clLine?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+          require(contentLength in 0..MAX_HTTP_BODY_BYTES) {
+            "Invalid AirPlay Content-Length: $contentLength"
+          }
         }
       }
-      if (headerEnd >= 0 && bytes.size >= headerEnd + contentLength) {
+      if (headerEnd >= 0 && bytes.size.toLong() >= headerEnd.toLong() + contentLength.toLong()) {
         val headStr = String(bytes, 0, headerEnd, StandardCharsets.US_ASCII)
         val statusCode = headStr.lines().firstOrNull()
           ?.split(" ")
@@ -987,12 +1002,18 @@ class AirPlayMrpClient(
       return null
     }
     val len = (aad[0].toInt() and 0xFF) or ((aad[1].toInt() and 0xFF) shl 8)
+    require(len in 0..MAX_HAP_BLOCK_BYTES) { "AirPlay HAP block too large: $len" }
     val encrypted = ByteArray(len + 16)
     dis.readFully(encrypted)
     return cipher.decrypt(encrypted, aad = aad)
   }
 
   companion object {
+    private const val MAX_DATA_PACKET_BYTES = 4 * 1024 * 1024
+    private const val MAX_HTTP_HEADER_BYTES = 16 * 1024
+    private const val MAX_HTTP_BODY_BYTES = 1024 * 1024
+    private const val MAX_HAP_BLOCK_BYTES = 16 * 1024
+
     const val MRP_CMD_PLAY = 1
     const val MRP_CMD_PAUSE = 2
     const val MRP_CMD_TOGGLE_PLAY_PAUSE = 3

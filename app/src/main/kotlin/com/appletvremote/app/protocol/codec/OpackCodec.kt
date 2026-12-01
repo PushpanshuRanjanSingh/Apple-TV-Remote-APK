@@ -12,14 +12,18 @@ import java.util.UUID
  */
 object OpackCodec {
 
+  private const val MAX_DEPTH = 64
+  private const val MAX_OBJECT_LIST = 16_384
+
   fun pack(value: Any?): ByteArray {
     val objectList = mutableListOf<ByteArray>()
     return packInternal(value, objectList)
   }
 
   fun unpack(data: ByteArray): Any? {
+    require(data.isNotEmpty()) { "Empty OPACK payload" }
     val objectList = mutableListOf<Any?>()
-    return unpackInternal(data, 0, objectList).first
+    return unpackInternal(data, 0, objectList, depth = 0).first
   }
 
   private fun packInternal(value: Any?, objectList: MutableList<ByteArray>): ByteArray {
@@ -115,6 +119,9 @@ object OpackCodec {
   }
 
   private fun readLeInt(data: ByteArray, pos: Int, count: Int): Long {
+    require(count in 1..8 && pos >= 0 && pos + count <= data.size) {
+      "OPACK integer read out of bounds (pos=$pos, count=$count, size=${data.size})"
+    }
     var res = 0L
     for (i in 0 until count) {
       res = res or ((data[pos + i].toLong() and 0xFFL) shl (8 * i))
@@ -126,7 +133,10 @@ object OpackCodec {
     data: ByteArray,
     startPos: Int,
     objectList: MutableList<Any?>,
+    depth: Int,
   ): Pair<Any?, Int> {
+    require(depth < MAX_DEPTH) { "OPACK nesting depth exceeded $MAX_DEPTH" }
+    require(startPos in data.indices) { "OPACK unexpected end of input at $startPos" }
     val b = data[startPos].toInt() and 0xFF
     var pos = startPos + 1
     var addToList = true
@@ -144,6 +154,7 @@ object OpackCodec {
         null
       }
       b == 0x05 -> {
+        require(pos + 16 <= data.size) { "OPACK UUID truncated" }
         val bb = ByteBuffer.wrap(data, pos, 16).order(ByteOrder.BIG_ENDIAN)
         val msb = bb.long
         val lsb = bb.long
@@ -157,7 +168,7 @@ object OpackCodec {
       }
       b in 0x08..0x2F -> b - 8
       b == 0x30 -> {
-        val v = data[pos].toInt() and 0xFF
+        val v = readLeInt(data, pos, 1).toInt()
         pos += 1
         v
       }
@@ -177,53 +188,64 @@ object OpackCodec {
         v
       }
       b == 0x35 -> {
+        require(pos + 4 <= data.size) { "OPACK float32 truncated" }
         val v = ByteBuffer.wrap(data, pos, 4).order(ByteOrder.LITTLE_ENDIAN).float.toDouble()
         pos += 4
         v
       }
       b == 0x36 -> {
+        require(pos + 8 <= data.size) { "OPACK float64 truncated" }
         val v = ByteBuffer.wrap(data, pos, 8).order(ByteOrder.LITTLE_ENDIAN).double
         pos += 8
         v
       }
       b in 0x40..0x60 -> {
         val len = b - 0x40
+        require(len <= data.size - pos) { "OPACK short string truncated" }
         val s = String(data, pos, len, StandardCharsets.UTF_8)
         pos += len
         s
       }
       b in 0x61..0x64 -> {
         val lenBytes = b - 0x60
-        val len = readLeInt(data, pos, lenBytes).toInt()
+        val rawLen = readLeInt(data, pos, lenBytes)
         pos += lenBytes
+        require(rawLen in 0L..(data.size - pos).toLong()) { "OPACK string length out of bounds: $rawLen" }
+        val len = rawLen.toInt()
         val s = String(data, pos, len, StandardCharsets.UTF_8)
         pos += len
         s
       }
       b in 0x70..0x90 -> {
         val len = b - 0x70
+        require(len <= data.size - pos) { "OPACK short bytes truncated" }
         val bytes = data.copyOfRange(pos, pos + len)
         pos += len
         bytes
       }
       b in 0x91..0x94 -> {
         val lenBytes = 1 shl ((b and 0x0F) - 1)
-        val len = readLeInt(data, pos, lenBytes).toInt()
+        val rawLen = readLeInt(data, pos, lenBytes)
         pos += lenBytes
+        require(rawLen in 0L..(data.size - pos).toLong()) { "OPACK bytes length out of bounds: $rawLen" }
+        val len = rawLen.toInt()
         val bytes = data.copyOfRange(pos, pos + len)
         pos += len
         bytes
       }
       b in 0xA0..0xC0 -> {
         addToList = false
-        objectList[b - 0xA0]
+        val idx = b - 0xA0
+        require(idx in objectList.indices) { "OPACK object ref out of bounds: $idx" }
+        objectList[idx]
       }
       b in 0xC1..0xC4 -> {
         addToList = false
         val lenBytes = b - 0xC0
-        val idx = readLeInt(data, pos, lenBytes).toInt()
+        val rawIdx = readLeInt(data, pos, lenBytes)
         pos += lenBytes
-        objectList[idx]
+        require(rawIdx in 0L until objectList.size.toLong()) { "OPACK object ref out of bounds: $rawIdx" }
+        objectList[rawIdx.toInt()]
       }
       b in 0xD0..0xDF -> {
         addToList = false
@@ -231,14 +253,15 @@ object OpackCodec {
         val list = mutableListOf<Any?>()
         if (count == 0x0F) {
           while (pos < data.size && (data[pos].toInt() and 0xFF) != 0x03) {
-            val (item, nextPos) = unpackInternal(data, pos, objectList)
+            val (item, nextPos) = unpackInternal(data, pos, objectList, depth + 1)
             list.add(item)
             pos = nextPos
           }
-          if (pos < data.size && (data[pos].toInt() and 0xFF) == 0x03) pos++
+          require(pos < data.size && (data[pos].toInt() and 0xFF) == 0x03) { "OPACK unterminated array" }
+          pos++
         } else {
           repeat(count) {
-            val (item, nextPos) = unpackInternal(data, pos, objectList)
+            val (item, nextPos) = unpackInternal(data, pos, objectList, depth + 1)
             list.add(item)
             pos = nextPos
           }
@@ -251,16 +274,17 @@ object OpackCodec {
         val map = linkedMapOf<Any?, Any?>()
         if (count == 0x0F) {
           while (pos < data.size && (data[pos].toInt() and 0xFF) != 0x03) {
-            val (k, kNext) = unpackInternal(data, pos, objectList)
-            val (v, vNext) = unpackInternal(data, kNext, objectList)
+            val (k, kNext) = unpackInternal(data, pos, objectList, depth + 1)
+            val (v, vNext) = unpackInternal(data, kNext, objectList, depth + 1)
             map[k] = v
             pos = vNext
           }
-          if (pos < data.size && (data[pos].toInt() and 0xFF) == 0x03) pos++
+          require(pos < data.size && (data[pos].toInt() and 0xFF) == 0x03) { "OPACK unterminated dict" }
+          pos++
         } else {
           repeat(count) {
-            val (k, kNext) = unpackInternal(data, pos, objectList)
-            val (v, vNext) = unpackInternal(data, kNext, objectList)
+            val (k, kNext) = unpackInternal(data, pos, objectList, depth + 1)
+            val (v, vNext) = unpackInternal(data, kNext, objectList, depth + 1)
             map[k] = v
             pos = vNext
           }
@@ -270,7 +294,7 @@ object OpackCodec {
       else -> error("Unknown OPACK tag 0x${b.toString(16)} at offset $startPos")
     }
 
-    if (addToList && pos - startPos > 1 && !containsValue(objectList, value)) {
+    if (addToList && pos - startPos > 1 && objectList.size < MAX_OBJECT_LIST && !containsValue(objectList, value)) {
       objectList.add(value)
     }
     return value to pos

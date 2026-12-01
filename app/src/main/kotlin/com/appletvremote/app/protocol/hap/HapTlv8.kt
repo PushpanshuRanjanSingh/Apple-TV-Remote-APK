@@ -23,10 +23,12 @@ object HapTlv8 {
   fun read(data: ByteArray): Map<Int, ByteArray> {
     val result = linkedMapOf<Int, ByteArray>()
     var pos = 0
-    while (pos + 2 <= data.size) {
+    while (pos < data.size) {
+      require(pos + 2 <= data.size) { "Truncated TLV8 header at offset $pos" }
       val tag = data[pos].toInt() and 0xFF
       val length = data[pos + 1].toInt() and 0xFF
-      val end = (pos + 2 + length).coerceAtMost(data.size)
+      require(pos + 2 + length <= data.size) { "Truncated TLV8 value for tag $tag at offset $pos" }
+      val end = pos + 2 + length
       val value = data.copyOfRange(pos + 2, end)
       val existing = result[tag]
       result[tag] = if (existing != null) existing + value else value

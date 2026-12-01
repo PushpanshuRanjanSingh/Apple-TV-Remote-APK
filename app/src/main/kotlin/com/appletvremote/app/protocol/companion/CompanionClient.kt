@@ -85,7 +85,7 @@ class CompanionClient(
   private var socket: Socket? = null
   private var input: DataInputStream? = null
   private var output: OutputStream? = null
-  private var cipher: HapSessionCipher? = null
+  @Volatile private var cipher: HapSessionCipher? = null
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var readerJob: Job? = null
@@ -365,29 +365,42 @@ class CompanionClient(
         val length = ((header[1].toInt() and 0xFF) shl 16) or
           ((header[2].toInt() and 0xFF) shl 8) or
           (header[3].toInt() and 0xFF)
+        require(length in 0..MAX_COMPANION_FRAME_BYTES) {
+          "Companion frame too large: $length bytes"
+        }
         val rawPayload = ByteArray(length)
         if (length > 0) stream.readFully(rawPayload)
 
-        val payload = if (cipher != null && rawPayload.isNotEmpty()) {
-          cipher!!.decrypt(rawPayload, aad = header)
+        val activeCipher = cipher
+        val payload = if (activeCipher != null && rawPayload.isNotEmpty()) {
+          require(rawPayload.size >= 16) { "Encrypted Companion frame too short: ${rawPayload.size}" }
+          activeCipher.decrypt(rawPayload, aad = header)
         } else {
           rawPayload
         }
 
         if (payload.isEmpty()) continue
         val decoded = OpackCodec.unpack(payload) as? Map<*, *> ?: continue
-        android.util.Log.d("AppleTvRemote", "Companion rx frame=$frameType keys=${decoded.keys}")
-        dispatchFrame(frameType, decoded)
+        if (com.appletvremote.app.BuildConfig.ENABLE_DEBUG_TOOLS) {
+          android.util.Log.d("AppleTvRemote", "Companion rx frame=$frameType keys=${decoded.keys}")
+        }
+        dispatchFrame(frameType, decoded, isAuthenticated = activeCipher != null)
       }
     } catch (t: Throwable) {
-      android.util.Log.e("AppleTvRemote", "Companion readLoop terminated", t)
+      if (com.appletvremote.app.BuildConfig.ENABLE_DEBUG_TOOLS) {
+        android.util.Log.e("AppleTvRemote", "Companion readLoop terminated", t)
+      }
       if (socket != null && socket?.isClosed == false) {
         onDisconnected(t)
       }
     }
   }
 
-  private fun dispatchFrame(frameType: CompanionFrameType, data: Map<*, *>) {
+  private fun dispatchFrame(
+    frameType: CompanionFrameType,
+    data: Map<*, *>,
+    isAuthenticated: Boolean,
+  ) {
     when (frameType) {
       CompanionFrameType.PS_START,
       CompanionFrameType.PS_NEXT,
@@ -398,6 +411,7 @@ class CompanionClient(
       CompanionFrameType.U_OPACK,
       CompanionFrameType.E_OPACK,
       CompanionFrameType.P_OPACK -> {
+        if (!isAuthenticated) return
         val msgType = (data["_t"] as? Number)?.toInt()
         val xid = (data["_x"] as? Number)?.toInt()
         if (msgType == 3 && xid != null) {
@@ -445,30 +459,42 @@ class CompanionClient(
     }
     val deferred = CompletableDeferred<Map<*, *>>()
     pendingAuth[expectedResponseType.code] = deferred
-    val withXid = LinkedHashMap<String, Any>(body).apply {
-      if ("_x" !in this) put("_x", xidGen.incrementAndGet())
+    try {
+      val withXid = LinkedHashMap<String, Any>(body).apply {
+        if ("_x" !in this) put("_x", xidGen.incrementAndGet())
+      }
+      sendFrame(frameType, OpackCodec.pack(withXid))
+      return withTimeout(8_000L) { deferred.await() }
+    } finally {
+      pendingAuth.remove(expectedResponseType.code, deferred)
     }
-    sendFrame(frameType, OpackCodec.pack(withXid))
-    return withTimeout(8_000L) { deferred.await() }
   }
 
   private suspend fun sendCommand(identifier: String, content: Map<String, Any>): Map<*, *> {
     val xid = xidGen.incrementAndGet()
     val deferred = CompletableDeferred<Map<*, *>>()
     pendingXid[xid] = deferred
-    val body = linkedMapOf<String, Any>(
-      "_i" to identifier,
-      "_t" to 2,
-      "_c" to content,
-      "_x" to xid,
-    )
-    sendFrame(CompanionFrameType.E_OPACK, OpackCodec.pack(body))
-    val resp = withTimeout(5_000L) { deferred.await() }
-    val errCode = (resp["_em"] as? String)
-    if (errCode != null) {
-      error("Companion error ($identifier): $errCode")
+    try {
+      val body = linkedMapOf<String, Any>(
+        "_i" to identifier,
+        "_t" to 2,
+        "_c" to content,
+        "_x" to xid,
+      )
+      sendFrame(CompanionFrameType.E_OPACK, OpackCodec.pack(body))
+      val resp = withTimeout(5_000L) { deferred.await() }
+      val errCode = (resp["_em"] as? String)
+      if (errCode != null) {
+        error("Companion error ($identifier): $errCode")
+      }
+      return resp
+    } finally {
+      pendingXid.remove(xid, deferred)
     }
-    return resp
+  }
+
+  companion object {
+    private const val MAX_COMPANION_FRAME_BYTES = 2 * 1024 * 1024
   }
 
   private suspend fun sendEvent(identifier: String, content: Map<String, Any>) {

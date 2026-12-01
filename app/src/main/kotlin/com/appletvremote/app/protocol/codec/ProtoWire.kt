@@ -71,6 +71,7 @@ object ProtoWire {
           FieldValue.Varint(v)
         }
         1 -> {
+          require(pos + 8 <= data.size) { "ProtoWire fixed64 truncated" }
           val v = ByteBuffer.wrap(data, pos, 8).order(ByteOrder.LITTLE_ENDIAN).long
           pos += 8
           FieldValue.Fixed64(v)
@@ -78,12 +79,14 @@ object ProtoWire {
         2 -> {
           val (len, p) = readVarint(data, pos)
           pos = p
-          val end = (pos + len.toInt()).coerceAtMost(data.size)
+          require(len in 0L..(data.size - pos).toLong()) { "ProtoWire length-delimited out of bounds: $len" }
+          val end = pos + len.toInt()
           val bytes = data.copyOfRange(pos, end)
           pos = end
           FieldValue.Bytes(bytes)
         }
         5 -> {
+          require(pos + 4 <= data.size) { "ProtoWire fixed32 truncated" }
           val v = ByteBuffer.wrap(data, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int
           pos += 4
           FieldValue.Fixed32(v)
@@ -100,6 +103,7 @@ object ProtoWire {
     var shift = 0
     var pos = start
     while (pos < data.size) {
+      require(shift < 70) { "ProtoWire varint too long" }
       val b = data[pos++].toInt() and 0xFF
       result = result or ((b.toLong() and 0x7FL) shl shift)
       if ((b and 0x80) == 0) break

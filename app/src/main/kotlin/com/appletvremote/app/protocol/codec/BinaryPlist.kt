@@ -10,6 +10,9 @@ import java.nio.charset.StandardCharsets
  */
 object BinaryPlist {
 
+  private const val MAX_BPLIST_OBJECTS = 65_536
+  private const val MAX_BPLIST_DEPTH = 64
+
   data class Uid(val value: Int)
 
   fun encode(root: Any?): ByteArray {
@@ -66,14 +69,29 @@ object BinaryPlist {
     trailer.position(6)
     val offsetIntSize = trailer.get().toInt() and 0xFF
     val refSize = trailer.get().toInt() and 0xFF
-    val numObjects = trailer.long.toInt()
-    val topObject = trailer.long.toInt()
-    val offsetTableOffset = trailer.long.toInt()
+    val numObjectsLong = trailer.long
+    val topObjectLong = trailer.long
+    val offsetTableOffsetLong = trailer.long
+
+    require(offsetIntSize in listOf(1, 2, 4, 8)) { "Invalid bplist offsetIntSize: $offsetIntSize" }
+    require(refSize in listOf(1, 2, 4)) { "Invalid bplist refSize: $refSize" }
+    require(numObjectsLong in 1L..MAX_BPLIST_OBJECTS.toLong()) { "Invalid bplist numObjects: $numObjectsLong" }
+    val numObjects = numObjectsLong.toInt()
+    require(topObjectLong in 0L until numObjectsLong) { "Invalid bplist topObject: $topObjectLong" }
+    val topObject = topObjectLong.toInt()
+    val trailerStart = (data.size - 32).toLong()
+    val offsetTableBytes = numObjectsLong * offsetIntSize.toLong()
+    require(offsetTableOffsetLong in 8L..trailerStart && offsetTableOffsetLong + offsetTableBytes <= trailerStart) {
+      "Invalid bplist offsetTableOffset: $offsetTableOffsetLong"
+    }
+    val offsetTableOffset = offsetTableOffsetLong.toInt()
 
     val offsets = IntArray(numObjects) { i ->
-      readBigEndian(data, offsetTableOffset + i * offsetIntSize, offsetIntSize).toInt()
+      val off = readBigEndian(data, offsetTableOffset + i * offsetIntSize, offsetIntSize)
+      require(off in 8L until offsetTableOffsetLong) { "Invalid bplist object offset: $off" }
+      off.toInt()
     }
-    return readObject(data, offsets, topObject, refSize)
+    return readObject(data, offsets, topObject, refSize, depth = 0, visiting = mutableSetOf())
   }
 
   fun buildRtiInputTextPayload(sessionUuid: ByteArray, text: String): ByteArray {
@@ -307,74 +325,113 @@ object BinaryPlist {
     return result
   }
 
-  private fun readObject(data: ByteArray, offsets: IntArray, objIdx: Int, refSize: Int): Any? {
-    val offset = offsets[objIdx]
-    val marker = data[offset].toInt() and 0xFF
-    val kind = marker and 0xF0
-    val info = marker and 0x0F
+  private fun readObject(
+    data: ByteArray,
+    offsets: IntArray,
+    objIdx: Int,
+    refSize: Int,
+    depth: Int,
+    visiting: MutableSet<Int>,
+  ): Any? {
+    require(depth < MAX_BPLIST_DEPTH) { "bplist nesting depth exceeded $MAX_BPLIST_DEPTH" }
+    require(objIdx in offsets.indices) { "bplist object ref out of bounds: $objIdx" }
+    require(visiting.add(objIdx)) { "bplist cyclic reference at object $objIdx" }
+    try {
+      val offset = offsets[objIdx]
+      val marker = data[offset].toInt() and 0xFF
+      val kind = marker and 0xF0
+      val info = marker and 0x0F
 
-    return when (kind) {
-      0x00 -> when (info) {
-        0x00 -> null
-        0x08 -> false
-        0x09 -> true
-        else -> null
-      }
-      0x10 -> {
-        val count = 1 shl info
-        readBigEndian(data, offset + 1, count)
-      }
-      0x20 -> {
-        val count = 1 shl info
-        if (count == 4) {
-          ByteBuffer.wrap(data, offset + 1, 4).order(ByteOrder.BIG_ENDIAN).float.toDouble()
-        } else {
+      return when (kind) {
+        0x00 -> when (info) {
+          0x00 -> null
+          0x08 -> false
+          0x09 -> true
+          else -> null
+        }
+        0x10 -> {
+          require(info in 0..3) { "Invalid bplist int size info: $info" }
+          val count = 1 shl info
+          require(offset + 1 + count <= data.size) { "bplist int truncated" }
+          readBigEndian(data, offset + 1, count)
+        }
+        0x20 -> {
+          require(info == 2 || info == 3) { "Invalid bplist real size info: $info" }
+          val count = 1 shl info
+          require(offset + 1 + count <= data.size) { "bplist real truncated" }
+          if (count == 4) {
+            ByteBuffer.wrap(data, offset + 1, 4).order(ByteOrder.BIG_ENDIAN).float.toDouble()
+          } else {
+            ByteBuffer.wrap(data, offset + 1, 8).order(ByteOrder.BIG_ENDIAN).double
+          }
+        }
+        0x30 -> {
+          require(offset + 9 <= data.size) { "bplist date truncated" }
           ByteBuffer.wrap(data, offset + 1, 8).order(ByteOrder.BIG_ENDIAN).double
         }
-      }
-      0x30 -> ByteBuffer.wrap(data, offset + 1, 8).order(ByteOrder.BIG_ENDIAN).double
-      0x40 -> {
-        val (len, start) = readCount(data, offset, info)
-        data.copyOfRange(start, start + len)
-      }
-      0x50 -> {
-        val (len, start) = readCount(data, offset, info)
-        String(data, start, len, StandardCharsets.US_ASCII)
-      }
-      0x60 -> {
-        val (len, start) = readCount(data, offset, info)
-        String(data, start, len * 2, StandardCharsets.UTF_16BE)
-      }
-      0x80 -> {
-        val count = info + 1
-        Uid(readBigEndian(data, offset + 1, count).toInt())
-      }
-      0xA0 -> {
-        val (count, start) = readCount(data, offset, info)
-        List(count) { i ->
-          val ref = readBigEndian(data, start + i * refSize, refSize).toInt()
-          readObject(data, offsets, ref, refSize)
+        0x40 -> {
+          val (len, start) = readCount(data, offset, info)
+          require(len in 0..(data.size - start)) { "bplist data length out of bounds: $len" }
+          data.copyOfRange(start, start + len)
         }
-      }
-      0xD0 -> {
-        val (count, start) = readCount(data, offset, info)
-        val map = linkedMapOf<Any?, Any?>()
-        for (i in 0 until count) {
-          val kRef = readBigEndian(data, start + i * refSize, refSize).toInt()
-          val vRef = readBigEndian(data, start + (count + i) * refSize, refSize).toInt()
-          map[readObject(data, offsets, kRef, refSize)] = readObject(data, offsets, vRef, refSize)
+        0x50 -> {
+          val (len, start) = readCount(data, offset, info)
+          require(len in 0..(data.size - start)) { "bplist ASCII string length out of bounds: $len" }
+          String(data, start, len, StandardCharsets.US_ASCII)
         }
-        map
+        0x60 -> {
+          val (len, start) = readCount(data, offset, info)
+          require(len >= 0 && len.toLong() * 2L <= (data.size - start).toLong()) {
+            "bplist UTF-16 string length out of bounds: $len"
+          }
+          String(data, start, len * 2, StandardCharsets.UTF_16BE)
+        }
+        0x80 -> {
+          val count = info + 1
+          require(count in 1..4 && offset + 1 + count <= data.size) { "bplist UID truncated" }
+          Uid(readBigEndian(data, offset + 1, count).toInt())
+        }
+        0xA0 -> {
+          val (count, start) = readCount(data, offset, info)
+          require(count >= 0 && count.toLong() * refSize.toLong() <= (data.size - start).toLong()) {
+            "bplist array count out of bounds: $count"
+          }
+          List(count) { i ->
+            val ref = readBigEndian(data, start + i * refSize, refSize).toInt()
+            readObject(data, offsets, ref, refSize, depth + 1, visiting)
+          }
+        }
+        0xD0 -> {
+          val (count, start) = readCount(data, offset, info)
+          require(count >= 0 && count.toLong() * 2L * refSize.toLong() <= (data.size - start).toLong()) {
+            "bplist dict count out of bounds: $count"
+          }
+          val map = linkedMapOf<Any?, Any?>()
+          for (i in 0 until count) {
+            val kRef = readBigEndian(data, start + i * refSize, refSize).toInt()
+            val vRef = readBigEndian(data, start + (count + i) * refSize, refSize).toInt()
+            map[readObject(data, offsets, kRef, refSize, depth + 1, visiting)] =
+              readObject(data, offsets, vRef, refSize, depth + 1, visiting)
+          }
+          map
+        }
+        else -> null
       }
-      else -> null
+    } finally {
+      visiting.remove(objIdx)
     }
   }
 
   private fun readCount(data: ByteArray, offset: Int, info: Int): Pair<Int, Int> {
     if (info != 0x0F) return info to (offset + 1)
+    require(offset + 2 <= data.size) { "bplist count marker truncated" }
     val intMarker = data[offset + 1].toInt() and 0xFF
-    val byteCount = 1 shl (intMarker and 0x0F)
-    val count = readBigEndian(data, offset + 2, byteCount).toInt()
-    return count to (offset + 2 + byteCount)
+    val sizeInfo = intMarker and 0x0F
+    require(sizeInfo in 0..3) { "Invalid bplist count int size: $sizeInfo" }
+    val byteCount = 1 shl sizeInfo
+    require(offset + 2 + byteCount <= data.size) { "bplist count value truncated" }
+    val countLong = readBigEndian(data, offset + 2, byteCount)
+    require(countLong in 0L..Int.MAX_VALUE.toLong()) { "bplist count overflow: $countLong" }
+    return countLong.toInt() to (offset + 2 + byteCount)
   }
 }
